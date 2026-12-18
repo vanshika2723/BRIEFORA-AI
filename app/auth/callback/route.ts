@@ -32,7 +32,7 @@ export async function GET(request: Request) {
     const { data, error } =
       await supabase.auth.exchangeCodeForSession(code);
 
-    if (error || !data.session || !data.user) {
+    if (error || !data.session) {
       console.error("Auth callback error:", error);
 
       return NextResponse.redirect(
@@ -40,29 +40,7 @@ export async function GET(request: Request) {
       );
     }
 
-    const isClient =
-      data.user.user_metadata?.account_type === "client";
-
-    if (isClient) {
-      const { error: accountError } = await supabase.rpc(
-        "ensure_brief_client_account"
-      );
-
-      if (accountError) {
-        console.error(
-          "Client account creation error:",
-          accountError
-        );
-
-        return NextResponse.redirect(
-          new URL(
-            "/app/login?error=client_setup_failed",
-            url.origin
-          )
-        );
-      }
-    }
-
+    // Allow only safe internal redirect paths.
     let destination = "/app/dashboard";
 
     if (next) {
@@ -83,10 +61,6 @@ export async function GET(request: Request) {
       } catch {
         destination = "/app/dashboard";
       }
-    }
-
-    if (isClient && destination === "/start-project") {
-      destination = "/start-project?resume=1";
     }
 
     return NextResponse.redirect(
