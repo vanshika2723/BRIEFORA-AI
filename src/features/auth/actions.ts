@@ -21,6 +21,7 @@ const resendSchema = z.object({
   email: z.string().trim().email("Enter a valid email address."),
 });
 
+
 export async function signUp(formData: FormData) {
   const validation = signupSchema.safeParse({
     fullName: formData.get("fullName"),
@@ -36,9 +37,13 @@ export async function signUp(formData: FormData) {
   }
 
   const { fullName, email, password } = validation.data;
-  const supabase = await createClient();
 
-  const siteUrl = process.env.NEXT_PUBLIC_SITE_URL;
+  const accountTypeValue = formData.get("accountType");
+  const accountType =
+    accountTypeValue === "client" ? "client" : "agency";
+
+  const supabase = await createClient();
+  const siteUrl = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, "");
 
   if (!siteUrl) {
     return {
@@ -47,14 +52,20 @@ export async function signUp(formData: FormData) {
     };
   }
 
+  const callbackUrl =
+    accountType === "client"
+      ? `${siteUrl}/auth/callback?next=/start-project`
+      : `${siteUrl}/auth/callback`;
+
   const { data, error } = await supabase.auth.signUp({
     email,
     password,
     options: {
       data: {
         full_name: fullName,
+        account_type: accountType,
       },
-      emailRedirectTo: `${siteUrl}/auth/callback`,
+      emailRedirectTo: callbackUrl,
     },
   });
 
@@ -72,11 +83,28 @@ export async function signUp(formData: FormData) {
     };
   }
 
+  if (data.session && accountType === "client") {
+    const { error: accountError } = await supabase.rpc(
+      "ensure_brief_client_account"
+    );
+
+    if (accountError) {
+      console.error("Client account creation error:", accountError);
+
+      return {
+        success: false,
+        message:
+          "Account created, but client setup failed. Please sign in again.",
+      };
+    }
+  }
+
   return {
     success: true,
     message: data.session
       ? "Account created successfully."
       : "Account created! Please check your email and verify your account.",
+    accountType,
   };
 }
 
@@ -113,6 +141,7 @@ export async function signIn(formData: FormData) {
   };
 }
 
+
 export async function resendVerificationEmail(formData: FormData) {
   const validation = resendSchema.safeParse({
     email: formData.get("email"),
@@ -121,11 +150,16 @@ export async function resendVerificationEmail(formData: FormData) {
   if (!validation.success) {
     return {
       success: false,
-      message: validation.error.issues[0]?.message ?? "Enter a valid email address.",
+      message:
+        validation.error.issues[0]?.message ??
+        "Enter a valid email address.",
     };
   }
 
-  const siteUrl = process.env.NEXT_PUBLIC_SITE_URL;
+  const accountType =
+    formData.get("accountType") === "client" ? "client" : "agency";
+
+  const siteUrl = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, "");
 
   if (!siteUrl) {
     return {
@@ -137,11 +171,16 @@ export async function resendVerificationEmail(formData: FormData) {
   try {
     const supabase = await createClient();
 
+    const emailRedirectTo =
+      accountType === "client"
+        ? `${siteUrl}/auth/callback?next=/start-project`
+        : `${siteUrl}/auth/callback`;
+
     const { error } = await supabase.auth.resend({
       type: "signup",
       email: validation.data.email,
       options: {
-        emailRedirectTo: `${siteUrl}/auth/callback`,
+        emailRedirectTo,
       },
     });
 
@@ -154,15 +193,18 @@ export async function resendVerificationEmail(formData: FormData) {
 
     return {
       success: true,
-      message: "Verification email sent! Please check your inbox and spam folder.",
+      message:
+        "Verification email sent! Please check your inbox and spam folder.",
     };
   } catch {
     return {
       success: false,
-      message: "Unable to resend verification email. Please try again later.",
+      message:
+        "Unable to resend verification email. Please try again later.",
     };
   }
 }
+
 
 export async function signOut() {
   const supabase = await createClient();

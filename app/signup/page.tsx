@@ -37,11 +37,27 @@ export default function SignupPage() {
   const [resendMessage, setResendMessage] = useState("");
   const [resendSuccess, setResendSuccess] = useState(false);
 
+  function getAccountType() {
+    if (typeof window === "undefined") {
+      return "agency";
+    }
+
+    const params = new URLSearchParams(window.location.search);
+
+    return params.get("intent") === "client"
+      ? "client"
+      : "agency";
+  }
+
   function handleSubmit(formData: FormData) {
     setMessage("");
     setSuccess(false);
     setShowResend(false);
     setResendMessage("");
+
+    const accountType = getAccountType();
+
+    formData.set("accountType", accountType);
 
     startTransition(async () => {
       const result = await signUp(formData);
@@ -49,8 +65,15 @@ export default function SignupPage() {
       setMessage(result.message);
       setSuccess(result.success);
 
-      if (result.success && result.message === "Account created successfully.") {
-        router.push("/app/dashboard");
+      if (
+        result.success &&
+        result.message === "Account created successfully."
+      ) {
+        if (result.accountType === "client") {
+          router.push("/start-project?resume=1");
+        } else {
+          router.push("/app/dashboard");
+        }
       } else if (
         result.success &&
         result.message.includes("verify your account")
@@ -66,6 +89,7 @@ export default function SignupPage() {
 
     const formData = new FormData();
     formData.set("email", email);
+    formData.set("accountType", getAccountType());
 
     startResendTransition(async () => {
       const result = await resendVerificationEmail(formData);
@@ -74,6 +98,8 @@ export default function SignupPage() {
       setResendSuccess(result.success);
     });
   }
+
+  const isClientIntent = getAccountType() === "client";
 
   return (
     <main className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-10">
@@ -134,7 +160,7 @@ export default function SignupPage() {
 
           <div className="mb-8">
             <p className="text-sm font-semibold text-blue-600">
-              GET STARTED
+              {isClientIntent ? "CLIENT REGISTRATION" : "GET STARTED"}
             </p>
 
             <h2 className="mt-2 text-3xl font-bold tracking-tight text-slate-900">
@@ -142,7 +168,9 @@ export default function SignupPage() {
             </h2>
 
             <p className="mt-2 text-sm leading-6 text-slate-500">
-              Sign up to start managing your projects with BRIEFORA AI.
+              {isClientIntent
+                ? "Create your client account to continue with your project brief."
+                : "Sign up to start managing your projects with BRIEFORA AI."}
             </p>
           </div>
 

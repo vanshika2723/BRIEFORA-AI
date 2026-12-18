@@ -18,14 +18,70 @@ import { createClient } from "@/lib/supabase/client";
 
 export default function LoginPage() {
   const router = useRouter();
+
   const [showPassword, setShowPassword] = useState(false);
   const [isPending, startTransition] = useTransition();
   const [message, setMessage] = useState("");
   const [currentYear, setCurrentYear] = useState<number | null>(null);
+  const [signupHref, setSignupHref] = useState("/signup");
 
   useEffect(() => {
     setCurrentYear(new Date().getFullYear());
+
+    const params = new URLSearchParams(window.location.search);
+    const intent = params.get("intent");
+    const next = params.get("next");
+
+    if (intent === "client") {
+      const signupParams = new URLSearchParams();
+      signupParams.set("intent", "client");
+
+      if (
+        next &&
+        next.startsWith("/") &&
+        !next.startsWith("//") &&
+        !next.includes("\\")
+      ) {
+        signupParams.set("next", next);
+      }
+
+      setSignupHref(`/signup?${signupParams.toString()}`);
+    }
   }, []);
+
+  function getSafeNextPath() {
+    if (typeof window === "undefined") {
+      return null;
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const next = params.get("next");
+
+    if (
+      !next ||
+      !next.startsWith("/") ||
+      next.startsWith("//") ||
+      next.includes("\\")
+    ) {
+      return null;
+    }
+
+    try {
+      const requestedUrl = new URL(next, window.location.origin);
+
+      if (requestedUrl.origin !== window.location.origin) {
+        return null;
+      }
+
+      return (
+        requestedUrl.pathname +
+        requestedUrl.search +
+        requestedUrl.hash
+      );
+    } catch {
+      return null;
+    }
+  }
 
   function handleSubmit(formData: FormData) {
     setMessage("");
@@ -51,18 +107,25 @@ export default function LoginPage() {
           return;
         }
 
-        const { data: clientAccount, error: clientError } = await supabase
-          .from("client_accounts")
-          .select("id")
-          .eq("user_id", user.id)
-          .maybeSingle();
+        const { data: clientAccounts, error: clientError } =
+          await supabase
+            .from("client_accounts")
+            .select("id")
+            .eq("user_id", user.id)
+            .limit(1);
 
         if (clientError) {
-          setMessage("Unable to determine your account type. Please try again.");
+          setMessage(
+            "Unable to determine your account type. Please try again."
+          );
           return;
         }
 
-        if (clientAccount) {
+        const nextPath = getSafeNextPath();
+
+        if (nextPath) {
+          router.push(nextPath);
+        } else if (clientAccounts && clientAccounts.length > 0) {
           router.push("/client/dashboard");
         } else {
           router.push("/app/dashboard");
@@ -230,7 +293,7 @@ export default function LoginPage() {
           <p className="mt-7 text-center text-sm text-slate-500">
             Don't have an account?{" "}
             <Link
-              href="/signup"
+              href={signupHref}
               className="font-semibold text-blue-600 hover:text-blue-700"
             >
               Create account
