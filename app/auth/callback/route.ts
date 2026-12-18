@@ -3,22 +3,26 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 
 export async function GET(request: Request) {
-  const requestUrl = new URL(request.url);
+  const url = new URL(request.url);
+  const code = url.searchParams.get("code");
+  const next = url.searchParams.get("next");
 
-  const code = requestUrl.searchParams.get("code");
-  const authError = requestUrl.searchParams.get("error");
+  const isReset =
+    next === "/app/reset-password" ||
+    next === "/reset-password";
 
-  // Supabase returned an authentication error.
-  if (authError) {
+  const isInvitation =
+    next?.startsWith("/team/accept-invitation") ?? false;
+
+  const errorRedirect = isReset
+    ? "/app/forgot-password?error=invalid_link"
+    : isInvitation
+      ? "/app/login?error=invitation_failed"
+      : "/app/login?error=verification_failed";
+
+  if (url.searchParams.has("error") || !code) {
     return NextResponse.redirect(
-      new URL("/login?error=verification_failed", requestUrl.origin)
-    );
-  }
-
-  // Verification code is missing.
-  if (!code) {
-    return NextResponse.redirect(
-      new URL("/login?error=missing_code", requestUrl.origin)
+      new URL(errorRedirect, url.origin)
     );
   }
 
@@ -29,17 +33,44 @@ export async function GET(request: Request) {
       await supabase.auth.exchangeCodeForSession(code);
 
     if (error || !data.session) {
+      console.error("Auth callback error:", error);
+
       return NextResponse.redirect(
-        new URL("/login?error=verification_failed", requestUrl.origin)
+        new URL(errorRedirect, url.origin)
       );
     }
 
+    // Allow only safe internal redirect paths.
+    let destination = "/app/dashboard";
+
+    if (next) {
+      try {
+        const requestedUrl = new URL(next, url.origin);
+
+        if (
+          requestedUrl.origin === url.origin &&
+          next.startsWith("/") &&
+          !next.startsWith("//") &&
+          !next.includes("\\")
+        ) {
+          destination =
+            requestedUrl.pathname +
+            requestedUrl.search +
+            requestedUrl.hash;
+        }
+      } catch {
+        destination = "/app/dashboard";
+      }
+    }
+
     return NextResponse.redirect(
-      new URL("/app/dashboard", requestUrl.origin)
+      new URL(destination, url.origin)
     );
-  } catch {
+  } catch (error) {
+    console.error("Auth callback failed:", error);
+
     return NextResponse.redirect(
-      new URL("/login?error=verification_failed", requestUrl.origin)
+      new URL(errorRedirect, url.origin)
     );
   }
 }

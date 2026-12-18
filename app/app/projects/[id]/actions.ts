@@ -12,15 +12,30 @@ const ALLOWED_STATUSES = [
   "archived",
 ] as const;
 
+type ProjectStatus = (typeof ALLOWED_STATUSES)[number];
+
+type ActionResult = {
+  success: boolean;
+  message: string;
+};
+
+function formatStatus(status: string) {
+  return status.replaceAll("_", " ").replace(/\b\w/g, (char) =>
+    char.toUpperCase()
+  );
+}
+
 export async function updateProjectStatusAction(
   projectId: string,
   newStatus: string
-) {
+): Promise<ActionResult> {
+  // 1. Validate input
   if (
-    !projectId ||
-    !ALLOWED_STATUSES.includes(
-      newStatus as (typeof ALLOWED_STATUSES)[number]
-    )
+    typeof projectId !== "string" ||
+    !projectId.trim() ||
+    projectId.length > 100 ||
+    typeof newStatus !== "string" ||
+    !ALLOWED_STATUSES.includes(newStatus as ProjectStatus)
   ) {
     return {
       success: false,
@@ -30,6 +45,7 @@ export async function updateProjectStatusAction(
 
   const supabase = await createClient();
 
+  // 2. Verify authenticated user
   const {
     data: { user },
     error: authError,
@@ -42,40 +58,62 @@ export async function updateProjectStatusAction(
     };
   }
 
-  // Fetch current project and verify its organization.
-  const { data: project, error: fetchError } = await supabase
+  // 3. Fetch project
+  const {
+    data: project,
+    error: projectError,
+  } = await supabase
     .from("projects")
-    .select("id, organization_id, status, title")
+    .select("id, organization_id, status, title, client_user_id")
     .eq("id", projectId)
     .maybeSingle();
 
-  if (fetchError || !project) {
-    console.error("Project fetch error:", fetchError);
+  if (projectError) {
+    console.error("Project fetch error:", projectError);
 
+    return {
+      success: false,
+      message: "Unable to verify project access.",
+    };
+  }
+
+  if (!project) {
     return {
       success: false,
       message: "Project not found or access denied.",
     };
   }
 
-  // Confirm the user has an active authorized membership.
-  const { data: membership, error: membershipError } =
-    await supabase
-      .from("memberships")
-      .select("id")
-      .eq("organization_id", project.organization_id)
-      .eq("user_id", user.id)
-      .eq("status", "active")
-      .in("role", ["agency_admin", "project_manager"])
-      .maybeSingle();
+  // 4. Verify active membership and authorized role
+  const {
+    data: membership,
+    error: membershipError,
+  } = await supabase
+    .from("memberships")
+    .select("id, role")
+    .eq("organization_id", project.organization_id)
+    .eq("user_id", user.id)
+    .eq("status", "active")
+    .in("role", ["agency_admin", "project_manager"])
+    .maybeSingle();
 
-  if (membershipError || !membership) {
+  if (membershipError) {
+    console.error("Membership verification error:", membershipError);
+
+    return {
+      success: false,
+      message: "Unable to verify your permissions.",
+    };
+  }
+
+  if (!membership) {
     return {
       success: false,
       message: "You do not have permission to update this project.",
     };
   }
 
+  // 5. Check whether status actually changed
   const previousStatus = project.status;
 
   if (previousStatus === newStatus) {
@@ -85,18 +123,24 @@ export async function updateProjectStatusAction(
     };
   }
 
-  const { data: updatedProject, error: updateError } = await supabase
+  // 6. Update project
+  // Matching previous status prevents overwriting a concurrent update.
+  const {
+    data: updatedProject,
+    error: updateError,
+  } = await supabase
     .from("projects")
     .update({
       status: newStatus,
       updated_at: new Date().toISOString(),
     })
-    .eq("id", projectId)
+    .eq("id", project.id)
     .eq("organization_id", project.organization_id)
+    .eq("status", previousStatus)
     .select("id")
     .maybeSingle();
 
-  if (updateError || !updatedProject) {
+  if (updateError) {
     console.error("Project status update error:", updateError);
 
     return {
@@ -105,7 +149,15 @@ export async function updateProjectStatusAction(
     };
   }
 
-  // Record the status change in project activity.
+  if (!updatedProject) {
+    return {
+      success: false,
+      message:
+        "Project status was changed by another user. Please refresh and try again.",
+    };
+  }
+
+  // 7. Record activity event
   const { error: activityError } = await supabase
     .from("activity_events")
     .insert({
@@ -123,19 +175,66 @@ export async function updateProjectStatusAction(
 
   if (activityError) {
     console.error("Project activity insert error:", activityError);
+  }
 
+  // 8. Create notification for the assigned client
+  let notificationError = null;
+
+  if (project.client_user_id) {
+    const { error } = await supabase
+      .from("notifications")
+      .insert({
+        recipient_user_id: project.client_user_id,
+        project_id: project.id,
+        type: "project_status_updated",
+        title: `Project "${project.title}" status changed from ${formatStatus(
+          previousStatus
+        )} to ${formatStatus(newStatus)}.`,
+      });
+
+    notificationError = error;
+
+    if (notificationError) {
+      console.error(
+        "Client project status notification error:",
+        notificationError
+      );
+    }
+  }
+
+  // 9. Revalidate affected pages
+  revalidatePath("/app/projects");
+  revalidatePath(`/app/projects/${projectId}`);
+  revalidatePath("/client/dashboard");
+  revalidatePath(`/client/projects/${projectId}`);
+
+  // 10. Return result
+  if (activityError && notificationError) {
     return {
       success: true,
       message:
-        "Status updated, but activity logging failed. Please check activity_events permissions.",
+        "Status updated, but activity logging and client notification failed.",
     };
   }
 
-  revalidatePath("/app/projects");
-  revalidatePath(`/app/projects/${projectId}`);
+  if (notificationError) {
+    return {
+      success: true,
+      message:
+        "Status updated successfully, but client notification could not be created.",
+    };
+  }
+
+  if (activityError) {
+    return {
+      success: true,
+      message:
+        "Status updated successfully, but activity logging failed.",
+    };
+  }
 
   return {
     success: true,
-    message: "Project status updated and activity recorded successfully.",
+    message: "Project status updated successfully.",
   };
 }

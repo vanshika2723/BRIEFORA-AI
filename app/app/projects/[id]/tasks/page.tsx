@@ -4,6 +4,7 @@ import { notFound, redirect } from "next/navigation";
 import { connection } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import TaskActions from "./task-actions";
+import TaskComments from "./task-comments";
 import {
   ArrowLeft,
   CalendarDays,
@@ -34,6 +35,30 @@ type Task = {
   visibility: string;
   created_at: string;
   updated_at: string;
+};
+
+type AssigneeProfile = {
+  id: string;
+  full_name: string | null;
+  avatar_url: string | null;
+};
+
+type CommentRow = {
+  id: string;
+  task_id: string;
+  body: string;
+  visibility: string;
+  author_user_id: string;
+  created_at: string;
+};
+
+type TaskCommentItem = {
+  id: string;
+  body: string;
+  visibility: string;
+  author_user_id: string;
+  created_at: string;
+  author_name: string;
 };
 
 function formatDate(date: string | null) {
@@ -104,6 +129,21 @@ export default async function ProjectTasksPage({ params }: Props) {
 
   if (!project) notFound();
 
+  // Check whether the current user is an active organization member.
+  const { data: membership, error: membershipError } = await supabase
+    .from("memberships")
+    .select("user_id")
+    .eq("organization_id", project.organization_id)
+    .eq("user_id", user.id)
+    .eq("status", "active")
+    .maybeSingle();
+
+  if (membershipError) {
+    console.error("Task comments membership fetch error:", membershipError);
+  }
+
+  const canComment = !!membership && !membershipError;
+
   const { data: tasks, error } = await supabase
     .from("tasks")
     .select(
@@ -117,6 +157,96 @@ export default async function ProjectTasksPage({ params }: Props) {
   }
 
   const items = (tasks ?? []) as Task[];
+  const taskIds = items.map((task) => task.id);
+
+  // Fetch profile details for assigned team members.
+  const assigneeIds = [
+    ...new Set(
+      items
+        .map((task) => task.assignee_user_id)
+        .filter((userId): userId is string => !!userId)
+    ),
+  ];
+
+  let assigneeMap = new Map<string, AssigneeProfile>();
+
+  if (assigneeIds.length > 0) {
+    const { data: profiles, error: profilesError } = await supabase
+      .from("profiles")
+      .select("id, full_name, avatar_url")
+      .in("id", assigneeIds);
+
+    if (profilesError) {
+      console.error("Task assignee profiles fetch error:", profilesError);
+    }
+
+    assigneeMap = new Map(
+      ((profiles ?? []) as AssigneeProfile[]).map((profile) => [
+        profile.id,
+        profile,
+      ])
+    );
+  }
+
+  // Fetch comments. Existing RLS policy controls which comments each user sees.
+  let commentMap = new Map<string, TaskCommentItem[]>();
+
+  if (taskIds.length > 0) {
+    const { data: comments, error: commentsError } = await supabase
+      .from("comments")
+      .select("id, task_id, body, visibility, author_user_id, created_at")
+      .eq("project_id", id)
+      .in("task_id", taskIds)
+      .order("created_at", { ascending: true });
+
+    if (commentsError) {
+      console.error("Task comments fetch error:", commentsError);
+    } else {
+      const commentRows = (comments ?? []) as CommentRow[];
+
+      const authorIds = [
+        ...new Set(commentRows.map((comment) => comment.author_user_id)),
+      ];
+
+      let authorMap = new Map<string, string>();
+
+      if (authorIds.length > 0) {
+        const { data: authors, error: authorsError } = await supabase
+          .from("profiles")
+          .select("id, full_name")
+          .in("id", authorIds);
+
+        if (authorsError) {
+          console.error("Comment author profiles fetch error:", authorsError);
+        }
+
+        authorMap = new Map(
+          (authors ?? []).map((author) => [
+            author.id,
+            author.full_name?.trim() || "Team member",
+          ])
+        );
+      }
+
+      commentMap = new Map();
+
+      for (const comment of commentRows) {
+        const existing = commentMap.get(comment.task_id) ?? [];
+
+        existing.push({
+          id: comment.id,
+          body: comment.body,
+          visibility: comment.visibility,
+          author_user_id: comment.author_user_id,
+          created_at: comment.created_at,
+          author_name:
+            authorMap.get(comment.author_user_id) || "Team member",
+        });
+
+        commentMap.set(comment.task_id, existing);
+      }
+    }
+  }
 
   const completed = items.filter((task) => task.status === "done").length;
   const inProgress = items.filter(
@@ -245,83 +375,98 @@ export default async function ProjectTasksPage({ params }: Props) {
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
-              {items.map((task) => (
-                <div
-                  key={task.id}
-                  className="flex flex-col justify-between gap-4 py-5 sm:flex-row sm:items-center"
-                >
-                  <div className="flex min-w-0 gap-3">
-                    <span className="mt-1 h-fit rounded-xl bg-violet-50 p-2.5 text-violet-700">
-                      {task.status === "done" ? (
-                        <CheckCircle2 size={20} />
-                      ) : (
-                        <ListTodo size={20} />
-                      )}
-                    </span>
+              {items.map((task) => {
+                const assignee = task.assignee_user_id
+                  ? assigneeMap.get(task.assignee_user_id)
+                  : null;
 
-                    <div className="min-w-0">
-                      <h3 className="font-semibold text-slate-900">
-                        {task.title}
-                      </h3>
+                const assigneeName = assignee?.full_name?.trim();
+                const taskComments = commentMap.get(task.id) ?? [];
 
-                      <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-slate-500">
-                        {task.description || "No description provided."}
-                      </p>
-
-                      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500">
-                        <span className="inline-flex items-center gap-1">
-                          <CalendarDays size={13} />
-                          Due: {formatDate(task.due_date)}
+                return (
+                  <div key={task.id} className="py-5">
+                    <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                      <div className="flex min-w-0 gap-3">
+                        <span className="mt-1 h-fit rounded-xl bg-violet-50 p-2.5 text-violet-700">
+                          {task.status === "done" ? (
+                            <CheckCircle2 size={20} />
+                          ) : (
+                            <ListTodo size={20} />
+                          )}
                         </span>
 
-                        <span className="inline-flex items-center gap-1">
-                          <UserRound size={13} />
-                          {task.assignee_user_id
-                            ? `Assignee: ${task.assignee_user_id.slice(0, 8)}...`
-                            : "Unassigned"}
+                        <div className="min-w-0">
+                          <h3 className="font-semibold text-slate-900">
+                            {task.title}
+                          </h3>
+
+                          <p className="mt-1 whitespace-pre-wrap text-sm leading-6 text-slate-500">
+                            {task.description || "No description provided."}
+                          </p>
+
+                          <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                            <span className="inline-flex items-center gap-1">
+                              <CalendarDays size={13} />
+                              Due: {formatDate(task.due_date)}
+                            </span>
+
+                            <span className="inline-flex items-center gap-1">
+                              <UserRound size={13} />
+                              {task.assignee_user_id
+                                ? `Assignee: ${assigneeName || "Member profile unavailable"}`
+                                : "Unassigned"}
+                            </span>
+
+                            <span className="inline-flex items-center gap-1">
+                              <Clock size={13} />
+                              Created: {formatDate(task.created_at)}
+                            </span>
+
+                            <span>
+                              {task.visibility === "client"
+                                ? "Client visible"
+                                : "Internal"}
+                            </span>
+
+                            {task.milestone_id && (
+                              <span className="rounded-full bg-blue-50 px-2.5 py-1 font-medium text-blue-700">
+                                Linked to milestone
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 flex-wrap items-center gap-2 sm:justify-end">
+                        <span
+                          className={`w-fit rounded-full px-3 py-1.5 text-xs font-semibold ${priorityStyle(
+                            task.priority
+                          )}`}
+                        >
+                          {formatLabel(task.priority)}
                         </span>
 
-                        <span className="inline-flex items-center gap-1">
-                          <Clock size={13} />
-                          Created: {formatDate(task.created_at)}
+                        <span
+                          className={`w-fit rounded-full px-3 py-1.5 text-xs font-semibold ${statusStyle(
+                            task.status
+                          )}`}
+                        >
+                          {formatLabel(task.status)}
                         </span>
 
-                        <span>
-                          {task.visibility === "client"
-                            ? "Client visible"
-                            : "Internal"}
-                        </span>
-
-                        {task.milestone_id && (
-                          <span className="rounded-full bg-blue-50 px-2.5 py-1 font-medium text-blue-700">
-                            Linked to milestone
-                          </span>
-                        )}
+                        <TaskActions projectId={id} taskId={task.id} />
                       </div>
                     </div>
+
+                    <TaskComments
+                      projectId={id}
+                      taskId={task.id}
+                      comments={taskComments}
+                      canComment={canComment}
+                    />
                   </div>
-
-                  <div className="flex shrink-0 flex-wrap items-center gap-2 sm:justify-end">
-                    <span
-                      className={`w-fit rounded-full px-3 py-1.5 text-xs font-semibold ${priorityStyle(
-                        task.priority
-                      )}`}
-                    >
-                      {formatLabel(task.priority)}
-                    </span>
-
-                    <span
-                      className={`w-fit rounded-full px-3 py-1.5 text-xs font-semibold ${statusStyle(
-                        task.status
-                      )}`}
-                    >
-                      {formatLabel(task.status)}
-                    </span>
-
-                    <TaskActions projectId={id} taskId={task.id} />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

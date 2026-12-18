@@ -17,6 +17,13 @@ type Milestone = {
   title: string;
 };
 
+type TeamMember = {
+  id: string;
+  full_name: string | null;
+  avatar_url: string | null;
+  role: string;
+};
+
 export default async function NewTaskPage({ params }: Props) {
   await connection();
 
@@ -60,6 +67,7 @@ export default async function NewTaskPage({ params }: Props) {
     redirect(`/app/projects/${id}/tasks`);
   }
 
+  // Fetch project milestones
   const { data: milestones, error: milestonesError } = await supabase
     .from("milestones")
     .select("id, title")
@@ -71,6 +79,48 @@ export default async function NewTaskPage({ params }: Props) {
   }
 
   const milestoneOptions = (milestones ?? []) as Milestone[];
+
+  // Fetch active organization memberships
+  const { data: activeMemberships, error: teamError } = await supabase
+    .from("memberships")
+    .select("user_id, role")
+    .eq("organization_id", project.organization_id)
+    .eq("status", "active");
+
+  if (teamError) {
+    console.error("Active team members fetch error:", teamError);
+  }
+
+  const activeMembers = activeMemberships ?? [];
+  const memberIds = [
+    ...new Set(activeMembers.map((member) => member.user_id)),
+  ];
+
+  let teamMembers: TeamMember[] = [];
+
+  // Fetch corresponding profile details
+  if (memberIds.length > 0) {
+    const { data: profiles, error: profilesError } = await supabase
+      .from("profiles")
+      .select("id, full_name, avatar_url")
+      .in("id", memberIds)
+      .order("full_name", { ascending: true });
+
+    if (profilesError) {
+      console.error("Team profiles fetch error:", profilesError);
+    }
+
+    const roleMap = new Map(
+      activeMembers.map((member) => [member.user_id, member.role])
+    );
+
+    teamMembers = (profiles ?? []).map((profile) => ({
+      id: profile.id,
+      full_name: profile.full_name,
+      avatar_url: profile.avatar_url,
+      role: roleMap.get(profile.id) ?? "team_member",
+    }));
+  }
 
   return (
     <main className="min-h-screen bg-slate-50 px-4 py-6 sm:px-6 lg:px-8">
@@ -106,6 +156,7 @@ export default async function NewTaskPage({ params }: Props) {
           <CreateTaskForm
             projectId={project.id}
             milestones={milestoneOptions}
+            teamMembers={teamMembers}
           />
         </section>
       </div>

@@ -12,6 +12,13 @@ type Props = {
   params: Promise<{ id: string; taskId: string }>;
 };
 
+type TeamMember = {
+  id: string;
+  full_name: string | null;
+  avatar_url: string | null;
+  role: string;
+};
+
 export default async function EditTaskPage({ params }: Props) {
   await connection();
 
@@ -50,7 +57,7 @@ export default async function EditTaskPage({ params }: Props) {
   const { data: task, error: taskError } = await supabase
     .from("tasks")
     .select(
-      "id, project_id, milestone_id, title, description, status, priority, due_date, visibility"
+      "id, project_id, milestone_id, assignee_user_id, title, description, status, priority, due_date, visibility"
     )
     .eq("id", taskId)
     .eq("project_id", id)
@@ -66,6 +73,47 @@ export default async function EditTaskPage({ params }: Props) {
 
   if (milestoneError) {
     console.error("Edit task milestones fetch error:", milestoneError);
+  }
+
+  // Fetch active organization members
+  const { data: activeMemberships, error: teamError } = await supabase
+    .from("memberships")
+    .select("user_id, role")
+    .eq("organization_id", project.organization_id)
+    .eq("status", "active");
+
+  if (teamError) {
+    console.error("Edit task active members fetch error:", teamError);
+  }
+
+  const activeMembers = activeMemberships ?? [];
+  const memberIds = [
+    ...new Set(activeMembers.map((member) => member.user_id)),
+  ];
+
+  let teamMembers: TeamMember[] = [];
+
+  if (memberIds.length > 0) {
+    const { data: profiles, error: profilesError } = await supabase
+      .from("profiles")
+      .select("id, full_name, avatar_url")
+      .in("id", memberIds)
+      .order("full_name", { ascending: true });
+
+    if (profilesError) {
+      console.error("Edit task profiles fetch error:", profilesError);
+    }
+
+    const roleMap = new Map(
+      activeMembers.map((member) => [member.user_id, member.role])
+    );
+
+    teamMembers = (profiles ?? []).map((profile) => ({
+      id: profile.id,
+      full_name: profile.full_name,
+      avatar_url: profile.avatar_url,
+      role: roleMap.get(profile.id) ?? "team_member",
+    }));
   }
 
   return (
@@ -90,6 +138,7 @@ export default async function EditTaskPage({ params }: Props) {
               projectId={id}
               task={task}
               milestones={milestones ?? []}
+              teamMembers={teamMembers}
             />
           </div>
         </section>

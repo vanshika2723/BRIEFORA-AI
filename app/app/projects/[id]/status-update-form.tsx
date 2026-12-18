@@ -1,7 +1,8 @@
 
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
 import { updateProjectStatusAction } from "./actions";
 import { Loader2, Save } from "lucide-react";
 
@@ -22,22 +23,44 @@ export default function StatusUpdateForm({
   projectId,
   currentStatus,
 }: Props) {
+  const router = useRouter();
+
   const [status, setStatus] = useState(currentStatus);
   const [message, setMessage] = useState("");
+  const [success, setSuccess] = useState(false);
   const [isPending, startTransition] = useTransition();
 
+  // Sync status when server component sends updated props
+  useEffect(() => {
+    setStatus(currentStatus);
+  }, [currentStatus]);
+
   function handleUpdate() {
+    if (isPending || status === currentStatus) return;
+
     setMessage("");
+    setSuccess(false);
 
     startTransition(async () => {
-      const result = await updateProjectStatusAction(
-        projectId,
-        status
-      );
+      try {
+        const result = await updateProjectStatusAction(
+          projectId,
+          status
+        );
 
-      setMessage(result.message);
+        setMessage(result.message);
+        setSuccess(result.success);
 
-      if (!result.success) {
+        if (result.success) {
+          router.refresh();
+        } else {
+          setStatus(currentStatus);
+        }
+      } catch (error) {
+        console.error("Project status update error:", error);
+
+        setMessage("Something went wrong. Please try again.");
+        setSuccess(false);
         setStatus(currentStatus);
       }
     });
@@ -58,9 +81,10 @@ export default function StatusUpdateForm({
         onChange={(event) => {
           setStatus(event.target.value);
           setMessage("");
+          setSuccess(false);
         }}
         disabled={isPending}
-        className="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-medium text-slate-700 outline-none transition focus:border-violet-500 focus:ring-2 focus:ring-violet-100 disabled:opacity-60"
+        className="w-full rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-medium text-slate-700 outline-none transition focus:border-violet-500 focus:ring-2 focus:ring-violet-100 disabled:cursor-not-allowed disabled:opacity-60"
       >
         {statuses.map((item) => (
           <option key={item.value} value={item.value}>
@@ -91,10 +115,9 @@ export default function StatusUpdateForm({
       {message && (
         <p
           role="status"
+          aria-live="polite"
           className={`text-sm ${
-            message.includes("successfully")
-              ? "text-emerald-600"
-              : "text-red-600"
+            success ? "text-emerald-600" : "text-red-600"
           }`}
         >
           {message}

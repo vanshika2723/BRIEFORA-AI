@@ -9,6 +9,7 @@ type CreateTaskInput = {
   title: string;
   description: string;
   milestoneId: string | null;
+  assigneeUserId?: string | null;
   status: string;
   priority: string;
   dueDate: string | null;
@@ -47,7 +48,7 @@ async function getAuthorizedProject(projectId: string) {
 
   const { data: project, error: projectError } = await supabase
     .from("projects")
-    .select("id, organization_id")
+    .select("id, organization_id, title, client_user_id")
     .eq("id", projectId)
     .maybeSingle();
 
@@ -143,6 +144,101 @@ async function validateMilestone(
   return !error && !!milestone;
 }
 
+// Validate that the assignee is an active member of this organization.
+async function validateAssignee(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  assigneeUserId: string | null | undefined,
+  organizationId: string
+) {
+  if (
+    assigneeUserId === undefined ||
+    assigneeUserId === null ||
+    assigneeUserId === ""
+  ) {
+    return true;
+  }
+
+  const { data: membership, error } = await supabase
+    .from("memberships")
+    .select("user_id")
+    .eq("organization_id", organizationId)
+    .eq("user_id", assigneeUserId)
+    .eq("status", "active")
+    .maybeSingle();
+
+  return !error && !!membership;
+}
+
+async function createProjectNotifications(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  organizationId: string,
+  projectId: string,
+  actorUserId: string,
+  title: string
+) {
+  const { data: members, error: membersError } = await supabase
+    .from("memberships")
+    .select("user_id")
+    .eq("organization_id", organizationId)
+    .eq("status", "active");
+
+  if (membersError) {
+    console.error("Notification recipients fetch error:", membersError);
+    return;
+  }
+
+  const recipients = (members ?? [])
+    .filter((member) => member.user_id !== actorUserId)
+    .map((member) => ({
+      recipient_user_id: member.user_id,
+      project_id: projectId,
+      type: "task_update",
+      title,
+    }));
+
+  if (recipients.length === 0) return;
+
+  const { error } = await supabase
+    .from("notifications")
+    .insert(recipients);
+
+  if (error) {
+    console.error("Project notification creation error:", error);
+  }
+}
+
+// Notify the assigned client when a client-visible task is completed.
+async function createClientTaskCompletionNotification(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  project: {
+    id: string;
+    title: string;
+    client_user_id: string | null;
+  },
+  taskTitle: string
+) {
+  if (!project.client_user_id) return false;
+
+  const { error } = await supabase
+    .from("notifications")
+    .insert({
+      recipient_user_id: project.client_user_id,
+      project_id: project.id,
+      type: "task_completed",
+      title: `Task "${taskTitle}" completed in project "${project.title}".`,
+    });
+
+  if (error) {
+    console.error("Client task completion notification error:", error);
+    return false;
+  }
+
+  revalidatePath("/client/dashboard");
+  revalidatePath(`/client/projects/${project.id}`);
+
+  return true;
+}
+
 // CREATE TASK
 export async function createTaskAction(input: CreateTaskInput) {
   const validation = validateTaskInput(input);
@@ -170,11 +266,25 @@ export async function createTaskAction(input: CreateTaskInput) {
     return { success: false, error: "Selected milestone is invalid." };
   }
 
+  const validAssignee = await validateAssignee(
+    auth.supabase,
+    input.assigneeUserId,
+    auth.project.organization_id
+  );
+
+  if (!validAssignee) {
+    return {
+      success: false,
+      error: "Selected assignee is not an active member of this organization.",
+    };
+  }
+
   const { data: task, error: taskError } = await auth.supabase
     .from("tasks")
     .insert({
       project_id: input.projectId,
       milestone_id: input.milestoneId || null,
+      assignee_user_id: input.assigneeUserId || null,
       title: input.title.trim(),
       description: input.description?.trim() || null,
       status: input.status,
@@ -182,7 +292,7 @@ export async function createTaskAction(input: CreateTaskInput) {
       due_date: input.dueDate || null,
       visibility: input.visibility,
     })
-    .select("id, title, status, priority")
+    .select("id, title, status, priority, assignee_user_id")
     .single();
 
   if (taskError || !task) {
@@ -209,11 +319,25 @@ export async function createTaskAction(input: CreateTaskInput) {
         title: task.title,
         status: task.status,
         priority: task.priority,
+        assignee_user_id: task.assignee_user_id,
       },
     });
 
   if (activityError) {
     console.error("Task activity log error:", activityError);
+  }
+
+  // Also handle a task created directly in the completed state.
+  if (
+    input.status === "done" &&
+    input.visibility === "client" &&
+    auth.project.client_user_id
+  ) {
+    await createClientTaskCompletionNotification(
+      auth.supabase,
+      auth.project,
+      task.title
+    );
   }
 
   revalidatePath(`/app/projects/${input.projectId}`);
@@ -253,21 +377,57 @@ export async function updateTaskAction(input: UpdateTaskInput) {
     return { success: false, error: "Selected milestone is invalid." };
   }
 
+  const validAssignee = await validateAssignee(
+    auth.supabase,
+    input.assigneeUserId,
+    auth.project.organization_id
+  );
+
+  if (!validAssignee) {
+    return {
+      success: false,
+      error: "Selected assignee is not an active member of this organization.",
+    };
+  }
+
+  // Fetch the previous task state to detect a new completion.
+  const { data: existingTask, error: existingTaskError } =
+    await auth.supabase
+      .from("tasks")
+      .select("id, title, status, visibility")
+      .eq("id", input.taskId)
+      .eq("project_id", input.projectId)
+      .maybeSingle();
+
+  if (existingTaskError || !existingTask) {
+    return {
+      success: false,
+      error: "Task not found or you do not have access to it.",
+    };
+  }
+
+  const updateData = {
+    milestone_id: input.milestoneId || null,
+    title: input.title.trim(),
+    description: input.description?.trim() || null,
+    status: input.status,
+    priority: input.priority,
+    due_date: input.dueDate || null,
+    visibility: input.visibility,
+    updated_at: new Date().toISOString(),
+
+    // Preserve existing assignment if the caller did not provide this field.
+    ...(input.assigneeUserId !== undefined
+      ? { assignee_user_id: input.assigneeUserId || null }
+      : {}),
+  };
+
   const { data: task, error } = await auth.supabase
     .from("tasks")
-    .update({
-      milestone_id: input.milestoneId || null,
-      title: input.title.trim(),
-      description: input.description?.trim() || null,
-      status: input.status,
-      priority: input.priority,
-      due_date: input.dueDate || null,
-      visibility: input.visibility,
-      updated_at: new Date().toISOString(),
-    })
+    .update(updateData)
     .eq("id", input.taskId)
     .eq("project_id", input.projectId)
-    .select("id, title, status, priority")
+    .select("id, title, status, priority, assignee_user_id")
     .maybeSingle();
 
   if (error || !task) {
@@ -294,11 +454,29 @@ export async function updateTaskAction(input: UpdateTaskInput) {
         title: task.title,
         status: task.status,
         priority: task.priority,
+        assignee_user_id: task.assignee_user_id,
       },
     });
 
   if (activityError) {
     console.error("Task update activity log error:", activityError);
+  }
+
+  // Notify only when the task newly becomes done and is client-visible.
+  const newlyCompleted =
+    existingTask.status !== "done" &&
+    input.status === "done";
+
+  if (
+    newlyCompleted &&
+    input.visibility === "client" &&
+    auth.project.client_user_id
+  ) {
+    await createClientTaskCompletionNotification(
+      auth.supabase,
+      auth.project,
+      task.title
+    );
   }
 
   revalidatePath(`/app/projects/${input.projectId}`);
@@ -381,4 +559,152 @@ export async function deleteTaskAction(input: {
   revalidatePath(`/app/projects/${projectId}/tasks`);
 
   return { success: true };
+}
+
+// ADD TASK COMMENT
+
+// ADD TASK COMMENT
+export async function addTaskCommentAction(input: {
+  projectId: string;
+  taskId: string;
+  body: string;
+  visibility: "internal" | "client";
+}) {
+  const projectId = input.projectId?.trim();
+  const taskId = input.taskId?.trim();
+  const body = input.body?.trim();
+
+  if (!projectId || !taskId || !body) {
+    return {
+      success: false,
+      error: "Project, task and comment are required.",
+    };
+  }
+
+  if (body.length > 10000) {
+    return {
+      success: false,
+      error: "Comment cannot exceed 10,000 characters.",
+    };
+  }
+
+  if (!["internal", "client"].includes(input.visibility)) {
+    return {
+      success: false,
+      error: "Invalid comment visibility.",
+    };
+  }
+
+  const supabase = await createClient();
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return {
+      success: false,
+      error: "Please log in to continue.",
+    };
+  }
+
+  // Fetch project details required for client notification.
+  const { data: project, error: projectError } = await supabase
+    .from("projects")
+    .select("id, organization_id, title, client_user_id")
+    .eq("id", projectId)
+    .maybeSingle();
+
+  if (projectError || !project) {
+    return {
+      success: false,
+      error: "Project not found or access denied.",
+    };
+  }
+
+  // Only active organization members can comment.
+  const { data: membership, error: membershipError } = await supabase
+    .from("memberships")
+    .select("user_id")
+    .eq("organization_id", project.organization_id)
+    .eq("user_id", user.id)
+    .eq("status", "active")
+    .maybeSingle();
+
+  if (membershipError || !membership) {
+    return {
+      success: false,
+      error: "You are not authorized to comment on this project.",
+    };
+  }
+
+  // Verify that the task belongs to the selected project.
+  const { data: task, error: taskError } = await supabase
+    .from("tasks")
+    .select("id, title")
+    .eq("id", taskId)
+    .eq("project_id", projectId)
+    .maybeSingle();
+
+  if (taskError || !task) {
+    return {
+      success: false,
+      error: "Task not found in this project.",
+    };
+  }
+
+  const { data: comment, error: commentError } = await supabase
+    .from("comments")
+    .insert({
+      project_id: projectId,
+      task_id: taskId,
+      author_user_id: user.id,
+      body,
+      visibility: input.visibility,
+    })
+    .select("id")
+    .single();
+
+  if (commentError || !comment) {
+    console.error("Task comment creation error:", commentError);
+
+    return {
+      success: false,
+      error:
+        commentError?.code === "42501"
+          ? "Database permission denied. Please check comment policies."
+          : "Unable to add comment. Please try again.",
+    };
+  }
+
+  // Notify the assigned client only for client-visible comments.
+  if (input.visibility === "client" && project.client_user_id) {
+    const { error: notificationError } = await supabase
+      .from("notifications")
+      .insert({
+        recipient_user_id: project.client_user_id,
+        project_id: project.id,
+        type: "client_comment_added",
+        title: `New client-visible comment on task "${task.title}" in project "${project.title}".`,
+      });
+
+    if (notificationError) {
+      console.error(
+        "Client comment notification error:",
+        notificationError
+      );
+    } else {
+      revalidatePath("/client/dashboard");
+      revalidatePath(`/client/projects/${project.id}`);
+    }
+  }
+
+  revalidatePath(`/app/projects/${projectId}`);
+  revalidatePath(`/app/projects/${projectId}/tasks`);
+  revalidatePath(`/app/projects/${projectId}/tasks/${taskId}/edit`);
+
+  return {
+    success: true,
+    commentId: comment.id,
+  };
 }

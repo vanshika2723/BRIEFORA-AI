@@ -621,3 +621,80 @@ export async function convertProjectRequestAction(requestId: string) {
     };
   }
 }
+
+export async function requestPasswordReset(email: string) {
+  const normalizedEmail = email.trim().toLowerCase();
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    return { success: false, message: "Enter a valid email address." };
+  }
+
+  const siteUrl = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/$/, "");
+
+  if (!siteUrl) {
+    return { success: false, message: "Site URL is not configured." };
+  }
+
+  const supabase = await createClient();
+
+  const { error } = await supabase.auth.resetPasswordForEmail(
+    normalizedEmail,
+    {
+      redirectTo: `${siteUrl}/auth/callback?next=/app/reset-password`,
+    }
+  );
+
+  if (error) {
+    console.error("Password reset request:", error.message);
+    return {
+      success: false,
+      message: "Unable to send reset email. Please try again later.",
+    };
+  }
+
+  return {
+    success: true,
+    message: "If an account exists for this email, a reset link has been sent.",
+  };
+}
+
+export async function resetPassword(newPassword: string) {
+  if (newPassword.length < 8) {
+    return {
+      success: false,
+      message: "Password must contain at least 8 characters.",
+    };
+  }
+
+  const supabase = await createClient();
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    return {
+      success: false,
+      message: "Reset session expired. Please request a new link.",
+    };
+  }
+
+  const { error } = await supabase.auth.updateUser({
+    password: newPassword,
+  });
+
+  if (error) {
+    return {
+      success: false,
+      message: "Unable to update password. Please try again.",
+    };
+  }
+
+  await supabase.auth.signOut({ scope: "global" });
+
+  return {
+    success: true,
+    message: "Password updated. Please log in again.",
+  };
+}

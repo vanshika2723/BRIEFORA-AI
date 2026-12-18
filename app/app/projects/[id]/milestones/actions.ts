@@ -36,7 +36,7 @@ async function getAuthorizedProject(projectId: string) {
 
   const { data: project, error: projectError } = await supabase
     .from("projects")
-    .select("id, organization_id, title")
+    .select("id, organization_id, title, client_user_id")
     .eq("id", projectId)
     .maybeSingle();
 
@@ -89,6 +89,42 @@ function validateMilestone(form: MilestoneInput) {
   }
 
   return null;
+}
+
+async function createMilestoneCompletionNotification(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  project: {
+    id: string;
+    client_user_id: string | null;
+    title: string;
+  },
+  milestoneTitle: string
+) {
+  if (!project.client_user_id) {
+    return true;
+  }
+
+  const { error } = await supabase
+    .from("notifications")
+    .insert({
+      recipient_user_id: project.client_user_id,
+      project_id: project.id,
+      type: "milestone_completed",
+      title: `Milestone "${milestoneTitle}" completed in project "${project.title}".`,
+    });
+
+  if (error) {
+    console.error(
+      "Milestone completion notification error:",
+      error
+    );
+    return false;
+  }
+
+  revalidatePath("/client/dashboard");
+  revalidatePath(`/client/projects/${project.id}`);
+
+  return true;
 }
 
 export async function createMilestoneAction(
@@ -177,6 +213,19 @@ export async function createMilestoneAction(
     console.error("Milestone activity logging error:", activityError);
   }
 
+  // Notify client if milestone is created as completed and visible.
+  if (
+    form.status === "completed" &&
+    form.is_client_visible &&
+    project.client_user_id
+  ) {
+    await createMilestoneCompletionNotification(
+      supabase,
+      project,
+      form.title.trim()
+    );
+  }
+
   revalidatePath(`/app/projects/${projectId}`);
   revalidatePath(`/app/projects/${projectId}/milestones`);
 
@@ -213,7 +262,7 @@ export async function updateMilestoneAction(
 
   const { data: existing, error: fetchError } = await supabase
     .from("milestones")
-    .select("id, title, status")
+    .select("id, title, status, is_client_visible")
     .eq("id", milestoneId)
     .eq("project_id", projectId)
     .maybeSingle();
@@ -265,6 +314,23 @@ export async function updateMilestoneAction(
 
   if (activityError) {
     console.error("Milestone activity logging error:", activityError);
+  }
+
+  // Notify only when the milestone newly becomes completed and visible.
+  const newlyCompleted =
+    existing.status !== "completed" &&
+    form.status === "completed";
+
+  if (
+    newlyCompleted &&
+    form.is_client_visible &&
+    project.client_user_id
+  ) {
+    await createMilestoneCompletionNotification(
+      supabase,
+      project,
+      form.title.trim()
+    );
   }
 
   revalidatePath(`/app/projects/${projectId}`);

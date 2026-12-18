@@ -4,13 +4,14 @@
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { Loader2, Save, X } from "lucide-react";
+import { Loader2, Save, X, UserRound } from "lucide-react";
 import { updateTaskAction } from "../../actions";
 
 type Task = {
   id: string;
   project_id: string;
   milestone_id: string | null;
+  assignee_user_id: string | null;
   title: string;
   description: string | null;
   status: string;
@@ -24,16 +25,25 @@ type Milestone = {
   title: string;
 };
 
+type TeamMember = {
+  id: string;
+  full_name: string | null;
+  avatar_url: string | null;
+  role: string;
+};
+
 type Props = {
   projectId: string;
   task: Task;
   milestones: Milestone[];
+  teamMembers: TeamMember[];
 };
 
 export default function EditTaskForm({
   projectId,
   task,
   milestones,
+  teamMembers,
 }: Props) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -42,6 +52,9 @@ export default function EditTaskForm({
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description || "");
   const [milestoneId, setMilestoneId] = useState(task.milestone_id || "");
+  const [assigneeUserId, setAssigneeUserId] = useState(
+    task.assignee_user_id || ""
+  );
   const [status, setStatus] = useState(task.status);
   const [priority, setPriority] = useState(task.priority);
   const [dueDate, setDueDate] = useState(task.due_date || "");
@@ -52,25 +65,31 @@ export default function EditTaskForm({
     setError("");
 
     startTransition(async () => {
-      const result = await updateTaskAction({
-        projectId,
-        taskId: task.id,
-        title,
-        description,
-        milestoneId: milestoneId || null,
-        status,
-        priority,
-        dueDate: dueDate || null,
-        visibility,
-      });
+      try {
+        const result = await updateTaskAction({
+          projectId,
+          taskId: task.id,
+          title,
+          description,
+          milestoneId: milestoneId || null,
+          assigneeUserId: assigneeUserId || null,
+          status,
+          priority,
+          dueDate: dueDate || null,
+          visibility,
+        });
 
-      if (!result.success) {
-        setError(result.error || "Unable to update task.");
-        return;
+        if (!result.success) {
+          setError(result.error || "Unable to update task.");
+          return;
+        }
+
+        router.push(`/app/projects/${projectId}/tasks`);
+        router.refresh();
+      } catch (err) {
+        console.error("Update task error:", err);
+        setError("Something went wrong. Please try again.");
       }
-
-      router.push(`/app/projects/${projectId}/tasks`);
-      router.refresh();
     });
   }
 
@@ -129,6 +148,36 @@ export default function EditTaskForm({
             </option>
           ))}
         </select>
+      </div>
+
+      <div>
+        <label
+          htmlFor="assignee"
+          className={`${labelClass} flex items-center gap-2`}
+        >
+          <UserRound size={16} />
+          Assign Team Member
+        </label>
+
+        <select
+          id="assignee"
+          value={assigneeUserId}
+          onChange={(e) => setAssigneeUserId(e.target.value)}
+          className={inputClass}
+        >
+          <option value="">Unassigned</option>
+
+          {teamMembers.map((member) => (
+            <option key={member.id} value={member.id}>
+              {member.full_name?.trim() || "Unnamed Member"} (
+              {member.role.replaceAll("_", " ")})
+            </option>
+          ))}
+        </select>
+
+        <p className="mt-2 text-xs text-slate-500">
+          Only active members of this organization can be assigned.
+        </p>
       </div>
 
       <div className="grid gap-5 sm:grid-cols-2">

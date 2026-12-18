@@ -10,6 +10,7 @@ import {
   Loader2,
   ListTodo,
   Save,
+  UserRound,
 } from "lucide-react";
 import { createTaskAction } from "../actions";
 
@@ -18,14 +19,23 @@ type Milestone = {
   title: string;
 };
 
+type TeamMember = {
+  id: string;
+  full_name: string | null;
+  avatar_url: string | null;
+  role: string;
+};
+
 type Props = {
   projectId: string;
   milestones: Milestone[];
+  teamMembers: TeamMember[];
 };
 
 export default function CreateTaskForm({
   projectId,
   milestones,
+  teamMembers,
 }: Props) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -35,6 +45,7 @@ export default function CreateTaskForm({
     title: "",
     description: "",
     milestone_id: "",
+    assignee_user_id: "",
     status: "todo",
     priority: "medium",
     due_date: "",
@@ -61,6 +72,7 @@ export default function CreateTaskForm({
           title: form.title.trim(),
           description: form.description.trim(),
           milestoneId: form.milestone_id || null,
+          assigneeUserId: form.assignee_user_id || null,
           status: form.status,
           priority: form.priority,
           dueDate: form.due_date || null,
@@ -128,6 +140,30 @@ export default function CreateTaskForm({
             </option>
           ))}
         </select>
+      </div>
+
+      <div>
+        <label className="mb-2 flex items-center gap-2 text-sm font-semibold text-slate-700">
+          <UserRound size={16} />
+          Assign To
+        </label>
+        <select
+          value={form.assignee_user_id}
+          onChange={(e) =>
+            updateField("assignee_user_id", e.target.value)
+          }
+          className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-violet-500"
+        >
+          <option value="">Unassigned</option>
+          {teamMembers.map((member) => (
+            <option key={member.id} value={member.id}>
+              {member.full_name?.trim() || "Unnamed Member"} ({member.role.replaceAll("_", " ")})
+            </option>
+          ))}
+        </select>
+        <p className="mt-2 text-xs text-slate-500">
+          Only active members of this organization are available.
+        </p>
       </div>
 
       <div className="grid gap-5 sm:grid-cols-2">
